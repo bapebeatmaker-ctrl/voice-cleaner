@@ -1,38 +1,54 @@
 import numpy as np
-from scipy.signal import butter, sosfilt, stft, istft
 
-def _filter(data, cutoff, btype, sr, order=4):
-    nyq = 0.5 * sr
-    norm = np.clip(cutoff / nyq, 0.001, 0.99)
-    sos = butter(order, norm, btype=btype, output="sos")
-    return sosfilt(sos, data, axis=0)
-
-def _peaking_eq(data, freq, gain_db, q, sr):
-    w0 = 2.0 * np.pi * freq / sr
-    alpha = np.sin(w0) / (2.0 * q)
-    A = 10.0 ** (gain_db / 40.0)
-    b0, b1, b2 = 1 + alpha * A, -2 * np.cos(w0), 1 - alpha * A
-    a0, a1, a2 = 1 + alpha / A, -2 * np.cos(w0), 1 - alpha / A
-    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
-    return sosfilt(sos, data, axis=0)
-
-def _fast_spectral_denoise(sig, sr, strength=0.82):
+def _fft_filter(sig, low_hz, high_hz, sr):
+    n = len(sig)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    mask = np.ones_like(freqs, dtype=np.float32)
+    if low_hz is not None:
+        mask *= np.clip((freqs - low_hz * 0.75) / (low_hz * 0.5 + 1e-6), 0.0, 1.0) ** 2
+    if high_hz is not None:
+        mask *= np.clip((high_hz * 1.25 - freqs) / (high_hz * 0.5 + 1e-6), 0.0, 1.0) ** 2
     out = np.zeros_like(sig)
     for ch in range(sig.shape[1]):
-        _, _, Zxx = stft(sig[:, ch], fs=sr, nperseg=1024, noverlap=768)
-        mag = np.abs(Zxx)
-        phase = np.angle(Zxx)
-        noise_floor = np.percentile(mag, 22, axis=1, keepdims=True)
-        thresh = noise_floor * (1.6 + strength * 2.4)
-        gain = np.clip((mag - thresh * strength) / (mag + 1e-8), 1.0 - strength, 1.0)
-        gain = np.power(gain, 1.35)
-        _, rec = istft(mag * gain * np.exp(1j * phase), fs=sr, nperseg=1024, noverlap=768)
-        L = min(len(sig), len(rec))
-        out[:L, ch] = rec[:L]
+        out[:, ch] = np.fft.irfft(np.fft.rfft(sig[:, ch]) * mask, n=n)
+    return out
+
+def _spectral_clean_and_eq(sig, sr, opts):
+    n, hop, win_len = len(sig), 512, 1024
+    win = np.hanning(win_len).astype(np.float32)
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / sr)
+
+    eq = np.ones_like(freqs, dtype=np.float32)
+    if opts.get("studio_eq", True):
+        eq += 0.42 * np.exp(-0.5 * ((freqs - 175.0) / 70.0) ** 2)
+        eq += 0.35 * np.exp(-0.5 * ((freqs - 4200.0) / 1300.0) ** 2)
+        eq *= np.clip((16000.0 - freqs) / 3500.0, 0.25, 1.0)
+
+    out = np.zeros_like(sig)
+    norm_env = np.zeros(n + win_len, dtype=np.float32)
+    pad = np.pad(sig, ((0, win_len), (0, 0)))
+    st = 0.96 if opts.get("strong_denoise", False) else 0.86
+
+    for ch in range(2):
+        frames = np.array([pad[i:i + win_len, ch] * win for i in range(0, n, hop)], dtype=np.float32)
+        spec = np.fft.rfft(frames, axis=1)
+        mag = np.abs(spec)
+        gain = np.ones_like(mag)
+        if opts.get("denoise", True):
+            noise = np.percentile(mag, 35, axis=0, keepdims=True)
+            thresh = noise * (1.8 + st * 2.8)
+            gain = np.clip((mag - thresh * st) / (mag + 1e-8), 0.03, 1.0) ** 1.6
+        clean_frames = np.fft.irfft(spec * gain * eq[None, :], axis=1) * win
+        acc = np.zeros(n + win_len, dtype=np.float32)
+        for idx, i in enumerate(range(0, n, hop)):
+            acc[i:i + win_len] += clean_frames[idx]
+            if ch == 0:
+                norm_env[i:i + win_len] += win ** 2
+        out[:, ch] = acc[:n] / np.maximum(norm_env[:n], 1e-6)
     return out
 
 def process_studio_voice(audio, sr, opts):
-    x = audio.astype(np.float32)
+    x = np.asarray(audio, dtype=np.float32)
     if x.ndim == 1:
         x = np.column_stack([x, x])
 
@@ -41,33 +57,28 @@ def process_studio_voice(audio, sr, opts):
         side = 0.5 * (x[:, 0] - x[:, 1])
         clean_mono = mid - 0.35 * np.abs(side) * np.sign(mid)
         x = np.column_stack([clean_mono, clean_mono])
-        x = _filter(x, 120.0, "high", sr, order=4)
-        x = _filter(x, 7500.0, "low", sr, order=4)
+        x = _fft_filter(x, 130.0, 7500.0, sr)
+    elif opts.get("wind_cut", True):
+        x = _fft_filter(x, 125.0, None, sr)
 
-    if opts.get("wind_cut", True):
-        x = _filter(x, 95.0, "high", sr, order=6)
+    x = _spectral_clean_and_eq(x, sr, opts)
 
-    if opts.get("denoise", True):
-        st = 0.94 if opts.get("strong_denoise", False) else 0.78
-        x = _fast_spectral_denoise(x, sr, strength=st)
-
+    # Аккуратный быстрый де-эссер (без зависаний)
     if opts.get("deesser", True):
-        sib = _filter(x, [5200.0, 8800.0], "band", sr, order=2)
+        sib = _fft_filter(x, 5800.0, 8800.0, sr)
         env = np.abs(sib)
-        thresh = 0.045
-        gain_red = np.where(env > thresh, thresh / (env + 1e-6), 1.0)
-        x = x - sib * (1.0 - np.clip(gain_red, 0.25, 1.0))
+        thresh = 0.065
+        red = np.where(env > thresh, thresh / (env + 1e-6), 1.0)
+        x = x - sib * (1.0 - np.clip(red, 0.55, 1.0))
 
-    if opts.get("studio_eq", True):
-        x = _peaking_eq(x, 180.0, 3.2, 1.2, sr)
-        x = _peaking_eq(x, 4500.0, 2.8, 1.4, sr)
-        x = _filter(x, 14500.0, "low", sr, order=2)
-
+    # Умный голосовой гейт + левелер (вычищает ветер в паузах в ноль, как Auphonic)
     if opts.get("leveler", True):
-        win = max(1, int(sr * 0.15))
+        win = max(1, int(sr * 0.12))
         kernel = np.ones(win, dtype=np.float32) / win
-        rms = np.sqrt(np.convolve(np.mean(x ** 2, axis=1), kernel, mode="same") + 1e-8)
-        gain = np.clip(0.14 / rms, 0.4, 4.5)[:, None]
-        x = np.tanh(x * gain * 1.15) / np.tanh(1.15)
+        rms = np.sqrt(np.convolve(np.mean(x ** 2, axis=1), kernel, mode="same") + 1e-9)
+        speech_floor = np.percentile(rms, 30) * 1.65
+        gate = np.clip((rms - speech_floor * 0.5) / (speech_floor + 1e-6), 0.04, 1.0) ** 1.5
+        gain = np.clip(0.14 / np.maximum(rms, speech_floor), 0.5, 4.0) * gate
+        x = np.tanh(x * gain[:, None] * 1.15) / np.tanh(1.15)
 
     return np.clip(x, -0.98, 0.98).astype(np.float32)
