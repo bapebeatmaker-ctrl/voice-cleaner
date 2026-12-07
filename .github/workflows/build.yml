@@ -8,8 +8,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install numpy scipy soundfile sounddevice noisereduce imageio-ffmpeg pyinstaller
-      - run: pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all noisereduce --collect-all imageio_ffmpeg --name "VOICE_CLEANER" cleaner_app.py
+      - run: |
+          pip install numpy soundfile sounddevice imageio-ffmpeg windnd pyinstaller
+          pip install pyrnnoise || echo "skip"
+      - run: pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all pyrnnoise --collect-all windnd --name "VOICE_CLEANER" cleaner_app.py
       - uses: actions/upload-artifact@v4
         with:
           name: VOICE_CLEANER_Windows
