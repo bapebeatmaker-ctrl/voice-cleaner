@@ -3,6 +3,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+import numpy as np
 import sounddevice as sd
 from dsp_cleaner import process_studio_voice, HAS_DEEPFILTER, HAS_NOISEREDUCE, HAS_RNN
 from media_io import VIDEO_EXTS, load_any_media, save_clean_media
@@ -13,11 +14,76 @@ except Exception:
     windnd = None
 
 
+class WaveformCanvas(tk.Canvas):
+    """Виджет для отрисовки waveform"""
+    
+    def __init__(self, master, height=80, bg="#11141a", **kwargs):
+        super().__init__(master, height=height, bg=bg, highlightthickness=0, **kwargs)
+        self.height = height
+        self.bg = bg
+    
+    def draw_waveform(self, audio, color="#38bdf8", label=""):
+        """Рисует waveform аудио"""
+        self.delete("all")
+        
+        if audio is None or len(audio) == 0:
+            self.create_text(
+                self.winfo_width() // 2, self.height // 2,
+                text="Нет данных", fill="#8b95a5", font=("Arial", 10)
+            )
+            return
+        
+        # Конвертируем в моно если стерео
+        if audio.ndim == 2:
+            mono = np.mean(audio, axis=1)
+        else:
+            mono = audio
+        
+        # Нормализуем
+        max_val = np.max(np.abs(mono))
+        if max_val > 0:
+            mono = mono / max_val
+        
+        width = self.winfo_width()
+        if width < 10:
+            width = 700
+        
+        # Downsample для отрисовки
+        samples_per_pixel = max(1, len(mono) // width)
+        downsampled = mono[::samples_per_pixel]
+        
+        mid_y = self.height // 2
+        amplitude = (self.height // 2) - 5
+        
+        # Рисуем waveform
+        points = []
+        for i, sample in enumerate(downsampled):
+            x = int(i * width / len(downsampled))
+            y = int(mid_y - sample * amplitude)
+            points.append((x, y))
+        
+        if len(points) > 1:
+            # Рисуем линии
+            for i in range(len(points) - 1):
+                self.create_line(
+                    points[i][0], points[i][1],
+                    points[i+1][0], points[i+1][1],
+                    fill=color, width=1
+                )
+        
+        # Label
+        if label:
+            self.create_text(
+                5, 5, text=label, fill=color,
+                font=("Arial", 9, "bold"), anchor="nw"
+            )
+
+
 class VoiceCleanerApp:
     def __init__(self, root):
         self.root = root
         self.root.title("VOICE CLEANER — AI Noise Remover")
-        self.root.geometry("780x580")
+        self.root.geometry("780x720")
         self.root.configure(bg="#181c24")
         self.root.resizable(False, False)
         
@@ -44,7 +110,7 @@ class VoiceCleanerApp:
             engines.append("SpectralGate ✓")
         
         if engines:
-            status = "Движки: " + " | ".join(engines)
+            status = "🧠 Движки: " + " | ".join(engines)
         else:
             status = "⚠ Нет нейросетей! Установи: pip install deepfilternet noisereduce"
         
@@ -55,31 +121,31 @@ class VoiceCleanerApp:
         tk.Label(
             self.root, text="VOICE", font=("Arial", 22, "bold"),
             bg="#181c24", fg="white"
-        ).place(x=35, y=18)
+        ).place(x=35, y=15)
         
         tk.Label(
             self.root, text="CLEANER", font=("Arial", 22, "bold"),
             bg="#181c24", fg="#e0523c"
-        ).place(x=130, y=18)
+        ).place(x=130, y=15)
         
         tk.Label(
             self.root, text="— AI Noise Remover", font=("Arial", 14),
             bg="#181c24", fg="#8b95a5"
-        ).place(x=290, y=24)
+        ).place(x=290, y=21)
         
         # Статус движков
         self.engine_lbl = tk.Label(
             self.root, text="Загрузка...", font=("Arial", 9),
             bg="#181c24", fg="#10b981"
         )
-        self.engine_lbl.place(x=35, y=52)
+        self.engine_lbl.place(x=35, y=48)
         
         # Зона загрузки файла
         box = tk.Frame(
             self.root, bg="#11141a",
             highlightbackground="#384152", highlightthickness=2
         )
-        box.place(x=35, y=75, width=710, height=100)
+        box.place(x=35, y=68, width=710, height=70)
         
         tk.Button(
             box,
@@ -87,7 +153,7 @@ class VoiceCleanerApp:
             bg="#262c3a", fg="white",
             activebackground="#e0523c", activeforeground="white",
             font=("Arial", 11, "bold"),
-            relief="flat", padx=20, pady=8, cursor="hand2",
+            relief="flat", padx=20, pady=6, cursor="hand2",
             command=self.load_file
         ).place(relx=0.5, rely=0.35, anchor="center")
         
@@ -96,9 +162,38 @@ class VoiceCleanerApp:
             text="MP4, MOV, MKV, WAV, MP3, FLAC, OGG",
             bg="#11141a", fg="#8b95a5", font=("Arial", 9)
         )
-        self.file_lbl.place(relx=0.5, rely=0.75, anchor="center")
+        self.file_lbl.place(relx=0.5, rely=0.78, anchor="center")
+        
+        # === WAVEFORM ВИЗУАЛИЗАЦИЯ ===
+        wave_frame = tk.Frame(self.root, bg="#181c24")
+        wave_frame.place(x=35, y=145, width=710, height=175)
+        
+        # Label ДО
+        tk.Label(
+            wave_frame, text="🔴 ДО обработки:", font=("Arial", 9, "bold"),
+            bg="#181c24", fg="#f87171"
+        ).pack(anchor="w", padx=5)
+        
+        # Canvas ДО
+        self.wave_before = WaveformCanvas(wave_frame, height=70, bg="#0d1117")
+        self.wave_before.pack(fill="x", padx=5, pady=(0, 5))
+        self.wave_before.draw_waveform(None)
+        
+        # Label ПОСЛЕ
+        tk.Label(
+            wave_frame, text="🟢 ПОСЛЕ обработки:", font=("Arial", 9, "bold"),
+            bg="#181c24", fg="#4ade80"
+        ).pack(anchor="w", padx=5)
+        
+        # Canvas ПОСЛЕ
+        self.wave_after = WaveformCanvas(wave_frame, height=70, bg="#0d1117")
+        self.wave_after.pack(fill="x", padx=5)
+        self.wave_after.draw_waveform(None)
         
         # Опции обработки
+        opts_frame = tk.Frame(self.root, bg="#181c24")
+        opts_frame.place(x=35, y=328, width=710, height=200)
+        
         self.vars = {
             k: tk.BooleanVar(value=v) for k, v in [
                 ("wind_cut", True),
@@ -123,15 +218,15 @@ class VoiceCleanerApp:
         
         for idx, (key, text) in enumerate(opts_ui):
             tk.Checkbutton(
-                self.root, text=text, variable=self.vars[key],
+                opts_frame, text=text, variable=self.vars[key],
                 bg="#181c24", fg="#e2e8f0",
                 selectcolor="#11141a",
                 activebackground="#181c24", activeforeground="white",
                 font=("Arial", 10), anchor="w"
-            ).place(x=35, y=190 + idx * 28)
+            ).pack(anchor="w", pady=1)
         
         # Кнопки управления
-        btn_y = 400
+        btn_y = 535
         
         self.proc_btn = tk.Button(
             self.root, text="🚀 START PROCESSING",
@@ -168,12 +263,12 @@ class VoiceCleanerApp:
             command=self.save_file
         ).place(x=550, y=btn_y, width=195, height=42)
         
-        # Прогресс-бар (текстовый)
+        # Прогресс
         self.progress_lbl = tk.Label(
             self.root, text="", font=("Arial", 9),
             bg="#181c24", fg="#f59e0b"
         )
-        self.progress_lbl.place(x=35, y=450)
+        self.progress_lbl.place(x=35, y=585)
         
         # Статус
         self.status = tk.Label(
@@ -181,7 +276,7 @@ class VoiceCleanerApp:
             text="Готов к работе (48 kHz Studio Quality)",
             bg="#181c24", fg="#8b95a5", font=("Arial", 9)
         )
-        self.status.place(x=35, y=475)
+        self.status.place(x=35, y=608)
         
         # Drag & Drop
         if windnd:
@@ -218,6 +313,11 @@ class VoiceCleanerApp:
             )
             self.status.configure(text="Файл загружен. Нажми START PROCESSING.")
             self.progress_lbl.configure(text="")
+            
+            # Рисуем waveform ДО
+            self.wave_before.draw_waveform(self.raw_audio, color="#f87171", label="ДО")
+            self.wave_after.draw_waveform(None)
+            
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось открыть файл:\n{e}")
             self.status.configure(text="Ошибка загрузки.")
@@ -249,6 +349,9 @@ class VoiceCleanerApp:
         self.ab_btn.configure(text="A/B: ПОСЛЕ", fg="#38bdf8")
         self.status.configure(text="✅ Готово! Нажми PLAY для проверки.")
         self.progress_lbl.configure(text="")
+        
+        # Рисуем waveform ПОСЛЕ
+        self.wave_after.draw_waveform(self.clean_audio, color="#4ade80", label="ПОСЛЕ")
     
     def _fail(self, err):
         self.proc_btn.configure(state="normal", text="🚀 START PROCESSING")
