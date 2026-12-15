@@ -1,382 +1,269 @@
+"""VOICE CLEANER DSP: профессиональная цепочка очистки голоса.
+MMSE-LSA (Ephraim-Malah) + minimum-statistics noise tracking, HPF SOS,
+hum-нотчи, Remove Music (stationary-median + VAD), De-Esser по полосе,
+Studio EQ (RBJ биквады), BS.1770-4 gated LUFS + true-peak limiter.
+Только numpy/scipy: без torch, без моделей, без сети. Память безопасна.
+"""
 import numpy as np
 from scipy import signal
-from scipy.ndimage import uniform_filter1d
+from scipy.fft import rfft, irfft
+from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d
+from scipy.special import expint
 
-# --- Импорты с fallback ---
-try:
-    from df import enhance, init_df
-    HAS_DEEPFILTER = True
-except Exception:
-    HAS_DEEPFILTER = False
+# Флаги для статуса в UI (движок теперь собственный спектральный).
+HAS_DEEPFILTER = False
+HAS_RNN = False
+HAS_NOISEREDUCE = True
 
-try:
-    import noisereduce as nr
-    HAS_NOISEREDUCE = True
-except Exception:
-    HAS_NOISEREDUCE = False
-
-try:
-    from pyrnnoise import RNNoise
-    HAS_RNN = True
-except Exception:
-    HAS_RNN = False
-
-try:
-    import pyloudnorm as pyln
-    HAS_LOUDNORM = True
-except Exception:
-    HAS_LOUDNORM = False
+SR = 48000
+N_FFT = 1024
+HOP = 256
+BLOCK = 20 * SR
+_WIN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
 
 
-def resample_audio(audio, orig_sr, target_sr):
-    """Ресемплинг аудио до целевой частоты"""
-    if orig_sr == target_sr:
-        return audio
-    if audio.ndim == 1:
-        num_samples = int(len(audio) * target_sr / orig_sr)
-        return signal.resample(audio, num_samples)
+def _sos_highpass(cutoff, sr, order=2):
+    return signal.butter(order, cutoff / (sr / 2.0), btype="high", output="sos")
+
+
+def _sos_notch(freq, sr, q=35.0):
+    b, a = signal.iirnotch(freq, q, fs=sr)
+    return signal.tf2sos(b, a)
+
+
+def _biquad_peaking(f0, db, q, sr):
+    A = 10 ** (db / 40.0)
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * q)
+    b0 = 1 + alpha * A
+    b1 = -2 * np.cos(w0)
+    b2 = 1 - alpha * A
+    a0 = 1 + alpha / A
+    a1 = -2 * np.cos(w0)
+    a2 = 1 - alpha / A
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
+
+
+def _biquad_shelf(f0, db, sr, kind="high", q=0.707):
+    A = 10 ** (db / 40.0)
+    w0 = 2 * np.pi * f0 / sr
+    cw, sw = np.cos(w0), np.sin(w0)
+    alpha = sw / (2 * q)
+    if kind == "high":
+        b0 = A * ((A + 1) + (A - 1) * cw + 2 * np.sqrt(A) * alpha)
+        b1 = -2 * A * ((A - 1) + (A + 1) * cw)
+        b2 = A * ((A + 1) + (A - 1) * cw - 2 * np.sqrt(A) * alpha)
+        a0 = (A + 1) - (A - 1) * cw + 2 * np.sqrt(A) * alpha
+        a1 = 2 * ((A - 1) - (A + 1) * cw)
+        a2 = (A + 1) - (A - 1) * cw - 2 * np.sqrt(A) * alpha
     else:
-        num_samples = int(audio.shape[0] * target_sr / orig_sr)
-        resampled = np.zeros((num_samples, audio.shape[1]), dtype=np.float32)
-        for ch in range(audio.shape[1]):
-            resampled[:, ch] = signal.resample(audio[:, ch], num_samples)
-        return resampled
+        b0 = A * ((A + 1) - (A - 1) * cw + 2 * np.sqrt(A) * alpha)
+        b1 = 2 * A * ((A - 1) - (A + 1) * cw)
+        b2 = A * ((A + 1) - (A - 1) * cw - 2 * np.sqrt(A) * alpha)
+        a0 = (A + 1) + (A - 1) * cw + 2 * np.sqrt(A) * alpha
+        a1 = -2 * ((A - 1) + (A + 1) * cw)
+        a2 = (A + 1) + (A - 1) * cw - 2 * np.sqrt(A) * alpha
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
 
 
-def highpass_filter(sig, cutoff_hz, sr, order=8):
-    """High-pass фильтр для удаления гула и ветра"""
-    nyq = sr / 2.0
-    normalized_cutoff = cutoff_hz / nyq
-    if normalized_cutoff >= 1.0:
-        normalized_cutoff = 0.99
-    b, a = signal.butter(order, normalized_cutoff, btype='high')
-    if sig.ndim == 1:
-        return signal.filtfilt(b, a, sig).astype(np.float32)
-    out = np.zeros_like(sig)
-    for ch in range(sig.shape[1]):
-        out[:, ch] = signal.filtfilt(b, a, sig[:, ch])
+def _filt(sos, x):
+    if x.ndim == 1:
+        return signal.sosfiltfilt(sos, x).astype(np.float32)
+    return signal.sosfiltfilt(sos, x, axis=0).astype(np.float32)
+
+
+def _stft_frames(x):
+    pad = np.pad(x, (N_FFT, N_FFT))
+    views = np.lib.stride_tricks.sliding_window_view(pad, N_FFT)[::HOP]
+    return (views * _WIN).astype(np.float32)
+
+
+def _noise_psd(mag2):
+    smooth = uniform_filter1d(mag2, size=9, axis=0, mode="nearest")
+    win_frames = max(8, int(1.5 * SR / HOP))
+    floor = minimum_filter1d(smooth, size=win_frames, axis=0, mode="nearest")
+    return floor * 1.9 + 1e-12
+
+
+def _lsa_gain(mag2, noise, state, floor):
+    post = mag2 / noise
+    alpha = 0.92
+    xi = alpha * (state["g"] ** 2) * state["post"] + (1 - alpha) * np.maximum(post - 1.0, 0.0)
+    xi = np.maximum(xi, 1e-6)
+    v = np.clip(xi / (1.0 + xi) * post, 1e-6, 60.0)
+    g = (xi / (1.0 + xi)) * np.exp(0.5 * expint(v))
+    g = np.clip(g, floor, 1.0).astype(np.float32)
+    g = uniform_filter1d(g, size=3, axis=1, mode="nearest")
+    g = signal.lfilter([0.35], [1.0, -0.65], g, axis=0).astype(np.float32)
+    state["g"] = g[-1].copy()
+    state["post"] = post[-1].copy()
+    return g
+
+
+def _music_gain(mag2, vad, freqs):
+    med = np.median(mag2, axis=0, keepdims=True) * 1.25 + 1e-12
+    post_m = mag2 / med
+    gm = np.sqrt(np.clip((post_m - 1.0) / (post_m + 0.5), 0.0, 1.0))
+    voice_band = ((freqs >= 250) & (freqs <= 4500)).astype(np.float32)
+    protect = vad[:, None] * 0.85 * voice_band[None, :]
+    return np.clip(gm + protect, 0.0, 1.0).astype(np.float32)
+
+
+def _deess_gain(mag2, freqs):
+    band = (freqs >= 5000) & (freqs <= 9000)
+    if not band.any():
+        return None, None
+    env = np.sqrt(np.maximum(mag2[:, band].sum(axis=1), 1e-12))
+    thr = np.percentile(env, 75) * 1.15 + 1e-9
+    red_db = -np.minimum(9.0, 6.0 * np.maximum(0.0, env / thr - 1.0))
+    red_db = signal.lfilter([0.25], [1.0, -0.75], red_db, axis=0)
+    g = (10 ** (red_db / 20.0)).astype(np.float32)
+    mask = np.zeros_like(freqs)
+    mask[band] = 1.0
+    edge = (freqs >= 4200) & (freqs < 5000)
+    mask[edge] = 0.5 * (1 - np.cos(np.pi * (freqs[edge] - 4200) / 800))
+    edge2 = (freqs > 9000) & (freqs <= 10200)
+    mask[edge2] = 0.5 * (1 + np.cos(np.pi * (freqs[edge2] - 9000) / 1200))
+    return g, mask.astype(np.float32)
+
+
+def _denoise_channel(x, opts, state):
+    n = len(x)
+    acc = np.zeros(n + N_FFT, dtype=np.float32)
+    norm = np.zeros(n + N_FFT, dtype=np.float32)
+    freqs = np.fft.rfftfreq(N_FFT, 1.0 / SR).astype(np.float32)
+    floor = 0.05 if opts.get("strong_denoise") else 0.12
+    do_music = bool(opts.get("remove_music"))
+    do_deess = bool(opts.get("deesser"))
+    win2 = _WIN ** 2
+    for start in range(0, n, BLOCK):
+        seg = x[max(0, start - N_FFT):min(n, start + BLOCK + N_FFT)]
+        off = start - max(0, start - N_FFT)
+        frames = _stft_frames(seg)
+        spec = rfft(frames, axis=1, workers=-1)
+        mag2 = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+        noise = _noise_psd(mag2)
+        g = _lsa_gain(mag2, noise, state, floor)
+        band_e = mag2[:, (freqs >= 300) & (freqs <= 3400)].sum(axis=1)
+        vad = np.clip(band_e / (mag2.sum(axis=1) + 1e-9) * 2.0, 0.0, 1.0).astype(np.float32)
+        if do_music:
+            g = g * _music_gain(mag2, vad, freqs)
+        if do_deess:
+            gd, mask = _deess_gain(mag2, freqs)
+            if gd is not None:
+                g = g * (1.0 - mask[None, :] * (1.0 - gd[:, None]))
+        spec = spec * g
+        rec = irfft(spec, n=N_FFT, axis=1, workers=-1).astype(np.float32) * _WIN
+        base = start - off
+        for i in range(rec.shape[0]):
+            p = base + i * HOP
+            if p < 0 or p + N_FFT > acc.shape[0]:
+                continue
+            acc[p:p + N_FFT] += rec[i]
+            norm[p:p + N_FFT] += win2
+    out = acc[:n] / np.maximum(norm[:n], 1e-6)
     return out.astype(np.float32)
 
 
-def lowpass_filter(sig, cutoff_hz, sr, order=8):
-    """Low-pass фильтр для удаления высокочастотного шипения"""
-    nyq = sr / 2.0
-    normalized_cutoff = cutoff_hz / nyq
-    if normalized_cutoff >= 1.0:
-        normalized_cutoff = 0.99
-    b, a = signal.butter(order, normalized_cutoff, btype='low')
-    if sig.ndim == 1:
-        return signal.filtfilt(b, a, sig).astype(np.float32)
-    out = np.zeros_like(sig)
-    for ch in range(sig.shape[1]):
-        out[:, ch] = signal.filtfilt(b, a, sig[:, ch])
-    return out.astype(np.float32)
+def _k_weight_sos(sr):
+    shelf = _biquad_shelf(1681.974, 3.999, sr, "high", 0.707)
+    hp = signal.butter(2, 38.135 / (sr / 2.0), btype="high", output="sos")
+    return np.vstack([shelf, hp])
 
 
-def spectral_gate_denoise(sig, sr, strength=0.75):
-    """Spectral gating через noisereduce - удаляет стационарный шум"""
-    if not HAS_NOISEREDUCE:
-        return sig
-    
-    if sig.ndim == 2:
-        # Обрабатываем каждый канал отдельно
-        out = np.zeros_like(sig)
-        for ch in range(sig.shape[1]):
-            try:
-                out[:, ch] = nr.reduce_noise(
-                    y=sig[:, ch],
-                    sr=sr,
-                    stationary=True,
-                    prop_decrease=strength,
-                    n_std_thresh_stationary=1.5,
-                    time_constant_s=2.0
-                )
-            except Exception:
-                out[:, ch] = sig[:, ch]
-        return out.astype(np.float32)
-    else:
-        try:
-            return nr.reduce_noise(
-                y=sig,
-                sr=sr,
-                stationary=True,
-                prop_decrease=strength,
-                n_std_thresh_stationary=1.5,
-                time_constant_s=2.0
-            ).astype(np.float32)
-        except Exception:
-            return sig
+def _integrated_lufs(x, sr):
+    kw = _filt(_k_weight_sos(sr), x)
+    if kw.ndim == 1:
+        kw = kw[:, None]
+    block = int(0.4 * sr)
+    hopb = int(0.1 * sr)
+    if len(kw) < block:
+        return -np.inf
+    n_blocks = (len(kw) - block) // hopb + 1
+    idx = np.arange(n_blocks)[:, None] * hopb + np.arange(block)[None, :]
+    z = (kw[idx] ** 2).mean(axis=1).sum(axis=1)
+    l = -0.691 + 10 * np.log10(np.maximum(z, 1e-12))
+    keep = l > -70.0
+    if not keep.any():
+        return -np.inf
+    zg = z[keep].mean()
+    rel = -0.691 + 10 * np.log10(max(zg, 1e-12)) - 10.0
+    keep2 = keep & (l > rel)
+    if not keep2.any():
+        return -np.inf
+    return -0.691 + 10 * np.log10(max(z[keep2].mean(), 1e-12))
 
 
-def deepfilter_denoise(sig, sr):
-    """DeepFilterNet - нейросетевое шумоподавление (лучшее качество)"""
-    if not HAS_DEEPFILTER:
-        return sig
-    
-    # DeepFilterNet требует 48kHz
-    if sr != 48000:
-        sig_48k = resample_audio(sig, sr, 48000)
-    else:
-        sig_48k = sig.copy()
-    
-    # DeepFilterNet работает с float32 tensor
-    try:
-        import torch
-        
-        model, df_state, _ = init_df()
-        
-        if sig_48k.ndim == 1:
-            audio_tensor = torch.from_numpy(sig_48k).float().unsqueeze(0)
-        else:
-            # Mono для DeepFilterNet
-            mono = np.mean(sig_48k, axis=1)
-            audio_tensor = torch.from_numpy(mono).float().unsqueeze(0)
-        
-        enhanced = enhance(model, df_state, audio_tensor)
-        result = enhanced.squeeze().numpy()
-        
-        if sr != 48000:
-            result = resample_audio(result, 48000, sr)
-        
-        # Возвращаем в стерео если нужно
-        if sig.ndim == 2:
-            result = np.column_stack([result, result])
-        
-        return result.astype(np.float32)
-    except Exception as e:
-        print(f"DeepFilterNet error: {e}")
-        return sig
+def _true_peak_limiter(x, sr, ceiling=0.97):
+    os4 = signal.resample_poly(x, 4, 1, axis=0)
+    env = maximum_filter1d(np.abs(os4), size=max(3, int(0.005 * 4 * sr)), axis=0, mode="nearest")
+    env = env[::4][:len(x)]
+    g = np.minimum(1.0, ceiling / np.maximum(env, 1e-9)).astype(np.float32)
+    g = minimum_filter1d(g, size=max(3, int(0.002 * sr)), axis=0, mode="nearest")
+    a = np.exp(-1.0 / (0.05 * sr))
+    rel = signal.lfilter([1 - a], [1.0, -a], g, axis=0).astype(np.float32)
+    g = np.minimum(g, rel)
+    if x.ndim == 2:
+        g = g[:, None] if g.ndim == 1 else g
+    return (x * g).astype(np.float32)
 
 
-def rnnoise_denoise(sig, sr):
-    """RNNoise - быстрое нейросетевое шумоподавление"""
-    if not HAS_RNN or sr != 48000:
-        return sig
-    
-    try:
-        denoiser = RNNoise(sample_rate=48000)
-        pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16)
-        
-        if sig.ndim == 1:
-            pcm = pcm.reshape(1, -1)
-        
-        out_chunks = [chunk[1] for chunk in denoiser.denoise_chunk(pcm.T)]
-        if out_chunks:
-            rnn_out = np.concatenate(out_chunks, axis=1).T.astype(np.float32) / 32767.0
-            if sig.ndim == 1:
-                rnn_out = rnn_out.flatten()
-            L = min(len(sig), len(rnn_out))
-            return rnn_out[:L] if sig.ndim == 1 else rnn_out[:L]
-    except Exception:
-        pass
-    return sig
-
-
-def adaptive_wiener(sig, sr, strength=0.5):
-    """Адаптивный Wiener фильтр с мягким подавлением"""
-    n_frames = max(1, len(sig) // 512)
-    win_len = min(2048, len(sig) // max(1, n_frames // 4))
-    win_len = max(512, win_len)
-    hop = win_len // 4
-    
-    win = np.hanning(win_len).astype(np.float32)
-    n = len(sig) if sig.ndim == 1 else sig.shape[0]
-    
-    if sig.ndim == 1:
-        sig = sig.reshape(-1, 1)
-    
-    n_channels = sig.shape[1]
-    out = np.zeros_like(sig)
-    
-    for ch in range(n_channels):
-        padded = np.pad(sig[:, ch], (0, win_len))
-        frames = [padded[i:i+win_len] * win for i in range(0, n, hop)]
-        if not frames:
-            out[:, ch] = sig[:, ch]
-            continue
-            
-        frames = np.array(frames, dtype=np.float32)
-        spec = np.fft.rfft(frames, axis=1)
-        mag = np.abs(spec)
-        
-        # Оценка шума по нижнему перцентилю
-        noise_floor = np.percentile(mag, 10, axis=0, keepdims=True)
-        
-        # SNR и gain с мягким порогом
-        snr = np.maximum(0, (mag - noise_floor) / (noise_floor + 1e-8))
-        gain = snr / (snr + strength)
-        
-        # Сглаживание gain во времени
-        for t in range(1, len(gain)):
-            gain[t] = 0.85 * gain[t-1] + 0.15 * gain[t]
-        
-        # Применяем gain
-        clean_spec = spec * gain
-        clean_frames = np.fft.irfft(clean_spec, n=win_len, axis=1) * win
-        
-        # Overlap-add
-        acc = np.zeros(n + win_len, dtype=np.float32)
-        norm = np.zeros(n + win_len, dtype=np.float32)
-        for idx, i in enumerate(range(0, n, hop)):
-            if idx < len(clean_frames):
-                acc[i:i+win_len] += clean_frames[idx]
-                norm[i:i+win_len] += win ** 2
-        
-        out[:, ch] = acc[:n] / np.maximum(norm[:n], 1e-6)
-    
-    if n_channels == 1:
-        return out.flatten().astype(np.float32)
-    return out.astype(np.float32)
-
-
-def deesser(sig, sr, threshold=0.04, reduction=0.5):
-    """De-esser для удаления свистящих звуков"""
-    # Выделяем сибилянты (6-10 kHz)
-    sib_band = highpass_filter(sig, 6000, sr, order=4)
-    sib_band = lowpass_filter(sib_band, 10000, sr, order=4)
-    
-    # envelope detection
-    env = np.abs(sib_band)
-    if sig.ndim == 2:
-        env = np.mean(env, axis=1)
-    
-    # Smooth envelope
-    smooth_len = int(sr * 0.005)
-    if smooth_len > 1:
-        env = uniform_filter1d(env, size=smooth_len)
-    
-    # Gain reduction где envelope выше порога
-    gain = np.where(env > threshold, 1.0 - reduction * (env - threshold) / (threshold + 1e-8), 1.0)
-    gain = np.clip(gain, 0.3, 1.0)
-    
-    if sig.ndim == 2:
-        gain = gain[:, np.newaxis]
-    
-    return (sig * gain).astype(np.float32)
-
-
-def studio_eq(sig, sr):
-    """Эмуляция студийного микрофона - лёгкий подъём presence и warmth"""
-    n = len(sig) if sig.ndim == 1 else sig.shape[0]
-    freqs = np.fft.rfftfreq(n, d=1.0/sr)
-    
-    # Warmth (150-250 Hz) + Presence (3-5 kHz) + Air (10-12 kHz)
-    eq = np.ones_like(freqs)
-    eq += 0.15 * np.exp(-0.5 * ((freqs - 200.0) / 80.0) ** 2)  # warmth
-    eq += 0.20 * np.exp(-0.5 * ((freqs - 4000.0) / 1500.0) ** 2)  # presence
-    eq += 0.10 * np.exp(-0.5 * ((freqs - 11000.0) / 2000.0) ** 2)  # air
-    
-    if sig.ndim == 1:
-        spec = np.fft.rfft(sig)
-        return np.fft.irfft(spec * eq, n=n).astype(np.float32)
-    
-    out = np.zeros_like(sig)
-    for ch in range(sig.shape[1]):
-        spec = np.fft.rfft(sig[:, ch])
-        out[:, ch] = np.fft.irfft(spec * eq, n=n)
-    return out.astype(np.float32)
-
-
-def normalize_lufs(sig, sr, target_lufs=-16.0):
-    """Нормализация громкости по стандарту LUFS"""
-    if HAS_LOUDNORM:
-        try:
-            meter = pyln.Meter(sr)
-            if sig.ndim == 1:
-                loudness = meter.integrated_loudness(sig)
-            else:
-                loudness = meter.integrated_loudness(sig)
-            
-            if np.isinf(loudness):
-                return sig
-            
-            gain_db = target_lufs - loudness
-            gain_linear = 10 ** (gain_db / 20.0)
-            return (sig * gain_linear).astype(np.float32)
-        except Exception:
-            pass
-    
-    # Fallback: simple RMS normalization
-    rms = np.sqrt(np.mean(sig ** 2))
-    if rms > 0:
-        target_rms = 0.15  # ~-16 dBFS
-        gain = target_rms / rms
-        gain = np.clip(gain, 0.5, 4.0)
-        return (sig * gain).astype(np.float32)
-    return sig
-
-
-def soft_clip(sig, threshold=0.95):
-    """Мягкий клиппинг для предотвращения перегруза"""
-    return np.tanh(sig / threshold) * threshold
-
-
-def process_studio_voice(audio, sr, opts):
-    """
-    Главная функция обработки голоса.
-    Цепочка: HPF -> Denoise -> DeEsser -> EQ -> Normalize -> Clip
-    """
+def process_studio_voice(audio, sr, opts, progress_cb=None):
+    """Цепочка: HPF+нотчи -> Remove Music(side) -> LSA-denoise -> DeEss -> EQ -> LUFS -> TP-limiter."""
     x = np.asarray(audio, dtype=np.float32)
-    
-    # Моно -> Стерео
     if x.ndim == 1:
         x = np.column_stack([x, x])
-    
-    # Ресемплинг до 48kHz для нейросетей
-    orig_sr = sr
-    target_sr = 48000
-    if sr != target_sr:
-        x = resample_audio(x, sr, target_sr)
-        sr = target_sr
-    
-    # 1. High-pass filter (удаление гула, ветра, топота)
+    orig_sr = int(sr)
+    if orig_sr != SR:
+        x = signal.resample_poly(x, SR, orig_sr, axis=0).astype(np.float32)
+    if progress_cb:
+        progress_cb("High-Pass / hum…")
+
     if opts.get("wind_cut", True):
-        cutoff = 120 if opts.get("strong_denoise", False) else 80
-        x = highpass_filter(x, cutoff, sr)
-    
-    # 2. Удаление музыки (mid-side processing)
-    if opts.get("remove_music", False):
+        cutoff = 100 if opts.get("strong_denoise") else 75
+        x = _filt(_sos_highpass(cutoff, SR, 2), x)
+        hum = 50.0
+        sos = np.vstack([_sos_notch(hum * k, SR) for k in (1, 2, 3, 4, 5, 6)])
+        x = _filt(sos, x)
+
+    if opts.get("remove_music", False) and x.shape[1] == 2:
         mid = 0.5 * (x[:, 0] + x[:, 1])
-        side = 0.5 * (x[:, 0] - x[:, 1])
-        # Подавляем side (где обычно музыка)
-        side *= 0.3
-        x = np.column_stack([mid + side, mid - side])
-    
-    # 3. Нейросетевое шумоподавление
+        side = 0.5 * (x[:, 0] - x[:, 1]) * 0.45
+        x = np.column_stack([mid + side, mid - side]).astype(np.float32)
+
     if opts.get("denoise", True):
-        # Приоритет: DeepFilterNet > RNNoise > noisereduce
-        if HAS_DEEPFILTER:
-            x = deepfilter_denoise(x, sr)
-        elif HAS_RNN and sr == 48000:
-            x = rnnoise_denoise(x, sr)
-        
-        # Дополнительный spectral gating
-        if HAS_NOISEREDUCE:
-            strength = 0.85 if opts.get("strong_denoise", False) else 0.65
-            x = spectral_gate_denoise(x, sr, strength=strength)
-    
-    # 4. Wiener фильтр (финальная полировка)
-    if opts.get("denoise", True):
-        wiener_strength = 0.4 if opts.get("strong_denoise", False) else 0.25
-        x = adaptive_wiener(x, sr, strength=wiener_strength)
-    
-    # 5. De-esser
-    if opts.get("deesser", True):
-        x = deesser(x, sr, threshold=0.035, reduction=0.45)
-    
-    # 6. Studio EQ
+        if progress_cb:
+            progress_cb("AI Denoise (MMSE-LSA)…")
+        chans = []
+        for ch in range(x.shape[1]):
+            state = {"g": np.ones(N_FFT // 2 + 1, dtype=np.float32),
+                     "post": np.ones(N_FFT // 2 + 1, dtype=np.float32)}
+            chans.append(_denoise_channel(x[:, ch], opts, state))
+        x = np.column_stack(chans) if len(chans) > 1 else chans[0][:, None]
+
     if opts.get("studio_eq", True):
-        x = studio_eq(x, sr)
-    
-    # 7. Нормализация громкости
+        if progress_cb:
+            progress_cb("Studio EQ…")
+        eq = np.vstack([
+            _biquad_shelf(120, 1.0, SR, "low"),
+            _biquad_peaking(250, -1.5, 1.0, SR),
+            _biquad_peaking(3200, 2.5, 1.2, SR),
+            _biquad_shelf(10000, 2.0, SR, "high"),
+        ])
+        x = _filt(eq, x)
+
     if opts.get("leveler", True):
-        x = normalize_lufs(x, sr, target_lufs=-16.0)
-    
-    # 8. Soft clip
-    x = soft_clip(x, threshold=0.95)
-    
-    # Ресемплинг обратно если нужно
-    if orig_sr != target_sr:
-        x = resample_audio(x, target_sr, orig_sr)
-    
-    return np.clip(x, -0.99, 0.99).astype(np.float32)
+        if progress_cb:
+            progress_cb("Loudness -16 LUFS…")
+        loud = _integrated_lufs(x, SR)
+        if np.isfinite(loud):
+            gain = 10 ** ((-16.0 - loud) / 20.0)
+            x = (x * gain).astype(np.float32)
+
+    if progress_cb:
+        progress_cb("True-peak limiter…")
+    x = _true_peak_limiter(x, SR, 0.97)
+
+    if orig_sr != SR:
+        x = signal.resample_poly(x, orig_sr, SR, axis=0).astype(np.float32)
+    return np.clip(x, -1.0, 1.0).astype(np.float32)
