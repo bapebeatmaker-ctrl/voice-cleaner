@@ -2,13 +2,13 @@
 MMSE-LSA (Ephraim-Malah) + minimum-statistics noise tracking, HPF SOS,
 hum-нотчи, Remove Music (stationary-median + VAD), De-Esser по полосе,
 Studio EQ (RBJ биквады), BS.1770-4 gated LUFS + true-peak limiter.
-Только numpy/scipy: без torch, без моделей, без сети. Память безопасна.
+Только numpy/scipy.signal/scipy.ndimage: без torch, без моделей, без сети,
+без scipy.special (E1 считается собственным векторным алгоритмом).
 """
 import numpy as np
 from scipy import signal
 from scipy.fft import rfft, irfft
 from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d
-from scipy.special import expint
 
 # Флаги для статуса в UI (движок теперь собственный спектральный).
 HAS_DEEPFILTER = False
@@ -20,6 +20,31 @@ N_FFT = 1024
 HOP = 256
 BLOCK = 20 * SR
 _WIN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+_EULER = 0.5772156649015329
+
+
+def _e1(x):
+    """Экспоненциальный интеграл E1(x), векторно, без scipy.special."""
+    x = np.asarray(x, dtype=np.float64)
+    x = np.maximum(x, 1e-12)
+    out = np.empty_like(x)
+    small = x <= 1.0
+    xs = x[small]
+    if xs.size:
+        acc = np.zeros_like(xs)
+        fact = 1.0
+        pw = np.ones_like(xs)
+        for k in range(1, 26):
+            fact *= k
+            pw = pw * (-xs)
+            acc += pw / (k * fact)
+        out[small] = -_EULER - np.log(xs) - acc
+    xb = x[~small]
+    if xb.size:
+        num = xb * xb + 2.334733 * xb + 0.250621
+        den = xb * xb + 3.330657 * xb + 1.681534
+        out[~small] = np.exp(-xb) / xb * (num / den)
+    return out
 
 
 def _sos_highpass(cutoff, sr, order=2):
@@ -91,7 +116,7 @@ def _lsa_gain(mag2, noise, state, floor):
     xi = alpha * (state["g"] ** 2) * state["post"] + (1 - alpha) * np.maximum(post - 1.0, 0.0)
     xi = np.maximum(xi, 1e-6)
     v = np.clip(xi / (1.0 + xi) * post, 1e-6, 60.0)
-    g = (xi / (1.0 + xi)) * np.exp(0.5 * expint(v))
+    g = (xi / (1.0 + xi)) * np.exp(0.5 * _e1(v))
     g = np.clip(g, floor, 1.0).astype(np.float32)
     g = uniform_filter1d(g, size=3, axis=1, mode="nearest")
     g = signal.lfilter([0.35], [1.0, -0.65], g, axis=0).astype(np.float32)
