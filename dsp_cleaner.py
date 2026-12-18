@@ -1,16 +1,15 @@
-"""VOICE CLEANER DSP: профессиональная цепочка очистки голоса.
-MMSE-LSA (Ephraim-Malah) + minimum-statistics noise tracking, HPF SOS,
-hum-нотчи, Remove Music (stationary-median + VAD), De-Esser по полосе,
-Studio EQ (RBJ биквады), BS.1770-4 gated LUFS + true-peak limiter.
-Только numpy/scipy.signal/scipy.ndimage: без torch, без моделей, без сети,
-без scipy.special (E1 считается собственным векторным алгоритмом).
+"""VOICE CLEANER DSP: кристально чистый голос как у Auphonic.
+Двухпроходная схема: (1) оценка шума + VAD по полосе речи, (2) MMSE-LSA
+с низким полом + гейт в АБСОЛЮТНУЮ тишину между фразами (hangover + фейды).
+HPF SOS, hum-нотчи, Remove Music (median + VAD), De-Esser по полосе,
+Studio EQ (RBJ), BS.1770-4 gated LUFS -16, true-peak limiter.
+Только numpy/scipy: без torch, без моделей, без сети, без scipy.special.
 """
 import numpy as np
 from scipy import signal
 from scipy.fft import rfft, irfft
 from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d
 
-# Флаги для статуса в UI (движок теперь собственный спектральный).
 HAS_DEEPFILTER = False
 HAS_RNN = False
 HAS_NOISEREDUCE = True
@@ -19,12 +18,14 @@ SR = 48000
 N_FFT = 1024
 HOP = 256
 BLOCK = 20 * SR
+FPB = BLOCK // HOP
 _WIN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+_FREQS = np.fft.rfftfreq(N_FFT, 1.0 / SR).astype(np.float32)
+_BAND = (_FREQS >= 300) & (_FREQS <= 3400)
 _EULER = 0.5772156649015329
 
 
 def _e1(x):
-    """Экспоненциальный интеграл E1(x), векторно, без scipy.special."""
     x = np.asarray(x, dtype=np.float64)
     x = np.maximum(x, 1e-12)
     out = np.empty_like(x)
@@ -60,12 +61,8 @@ def _biquad_peaking(f0, db, q, sr):
     A = 10 ** (db / 40.0)
     w0 = 2 * np.pi * f0 / sr
     alpha = np.sin(w0) / (2 * q)
-    b0 = 1 + alpha * A
-    b1 = -2 * np.cos(w0)
-    b2 = 1 - alpha * A
-    a0 = 1 + alpha / A
-    a1 = -2 * np.cos(w0)
-    a2 = 1 - alpha / A
+    b0, b1, b2 = 1 + alpha * A, -2 * np.cos(w0), 1 - alpha * A
+    a0, a1, a2 = 1 + alpha / A, -2 * np.cos(w0), 1 - alpha / A
     return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
 
 
@@ -97,17 +94,50 @@ def _filt(sos, x):
     return signal.sosfiltfilt(sos, x, axis=0).astype(np.float32)
 
 
-def _stft_frames(x):
-    pad = np.pad(x, (N_FFT, N_FFT))
-    views = np.lib.stride_tricks.sliding_window_view(pad, N_FFT)[::HOP]
-    return (views * _WIN).astype(np.float32)
+def _frame_views(x):
+    xp = np.pad(x, (N_FFT, N_FFT))
+    return np.lib.stride_tricks.sliding_window_view(xp, N_FFT)[::HOP]
+
+
+def _chunks(K):
+    for k0 in range(0, K, FPB):
+        yield k0, min(K, k0 + FPB)
 
 
 def _noise_psd(mag2):
     smooth = uniform_filter1d(mag2, size=9, axis=0, mode="nearest")
-    win_frames = max(8, int(1.5 * SR / HOP))
+    win_frames = max(8, int(2.0 * SR / HOP))
     floor = minimum_filter1d(smooth, size=win_frames, axis=0, mode="nearest")
-    return floor * 1.9 + 1e-12
+    return floor * 1.8 + 1e-12
+
+
+def _pass1_metrics(views):
+    K = len(views)
+    snr = np.zeros(K, dtype=np.float32)
+    enr = np.zeros(K, dtype=np.float32)
+    for k0, k1 in _chunks(K):
+        frames = (views[k0:k1] * _WIN).astype(np.float32)
+        spec = rfft(frames, axis=1, workers=-1)
+        mag2 = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+        noise = _noise_psd(mag2)
+        band_post = (mag2[:, _BAND] / noise[:, _BAND]).mean(axis=1)
+        energy = mag2.sum(axis=1)
+        nenergy = noise.sum(axis=1)
+        snr[k0:k1] = band_post
+        enr[k0:k1] = energy / (nenergy * 3.0 + 1e-12)
+    return snr, enr
+
+
+def _make_gate(snr, enr, strong):
+    m_snr = np.clip(np.log10(np.maximum(snr, 1e-3)) / 1.2, 0.0, 1.0)
+    m_en = np.clip(np.log10(np.maximum(enr, 1e-3)) / 1.0, 0.0, 1.0)
+    p = np.clip(0.55 * m_snr + 0.45 * m_en, 0.0, 1.0)
+    thr = 0.35 if strong else 0.30
+    binary = (p > thr).astype(np.float32)
+    hang_s = 0.12 if strong else 0.18
+    hang = maximum_filter1d(binary, size=max(3, int(hang_s * SR / HOP)), mode="nearest")
+    gate = uniform_filter1d(hang, size=5, mode="nearest").astype(np.float32)
+    return gate
 
 
 def _lsa_gain(mag2, noise, state, floor):
@@ -139,8 +169,8 @@ def _deess_gain(mag2, freqs):
     if not band.any():
         return None, None
     env = np.sqrt(np.maximum(mag2[:, band].sum(axis=1), 1e-12))
-    thr = np.percentile(env, 75) * 1.15 + 1e-9
-    red_db = -np.minimum(9.0, 6.0 * np.maximum(0.0, env / thr - 1.0))
+    thr = np.percentile(env, 85) * 1.15 + 1e-9
+    red_db = -np.minimum(6.0, 5.0 * np.maximum(0.0, env / thr - 1.0))
     red_db = signal.lfilter([0.25], [1.0, -0.75], red_db, axis=0)
     g = (10 ** (red_db / 20.0)).astype(np.float32)
     mask = np.zeros_like(freqs)
@@ -152,25 +182,24 @@ def _deess_gain(mag2, freqs):
     return g, mask.astype(np.float32)
 
 
-def _denoise_channel(x, opts, state):
-    n = len(x)
+def _pass2_clean(views, gate, opts, state):
+    n = len(views) * HOP - N_FFT
     acc = np.zeros(n + N_FFT, dtype=np.float32)
     norm = np.zeros(n + N_FFT, dtype=np.float32)
-    freqs = np.fft.rfftfreq(N_FFT, 1.0 / SR).astype(np.float32)
-    floor = 0.05 if opts.get("strong_denoise") else 0.12
+    freqs = _FREQS
+    strong = bool(opts.get("strong_denoise"))
+    floor = 0.02 if strong else 0.05
     do_music = bool(opts.get("remove_music"))
     do_deess = bool(opts.get("deesser"))
     win2 = _WIN ** 2
-    for start in range(0, n, BLOCK):
-        seg = x[max(0, start - N_FFT):min(n, start + BLOCK + N_FFT)]
-        off = start - max(0, start - N_FFT)
-        frames = _stft_frames(seg)
+    for k0, k1 in _chunks(len(views)):
+        frames = (views[k0:k1] * _WIN).astype(np.float32)
         spec = rfft(frames, axis=1, workers=-1)
         mag2 = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
         noise = _noise_psd(mag2)
         g = _lsa_gain(mag2, noise, state, floor)
-        band_e = mag2[:, (freqs >= 300) & (freqs <= 3400)].sum(axis=1)
-        vad = np.clip(band_e / (mag2.sum(axis=1) + 1e-9) * 2.0, 0.0, 1.0).astype(np.float32)
+        g = g * gate[k0:k1, None]
+        vad = gate[k0:k1]
         if do_music:
             g = g * _music_gain(mag2, vad, freqs)
         if do_deess:
@@ -179,9 +208,8 @@ def _denoise_channel(x, opts, state):
                 g = g * (1.0 - mask[None, :] * (1.0 - gd[:, None]))
         spec = spec * g
         rec = irfft(spec, n=N_FFT, axis=1, workers=-1).astype(np.float32) * _WIN
-        base = start - off
         for i in range(rec.shape[0]):
-            p = base + i * HOP
+            p = (k0 + i) * HOP - N_FFT
             if p < 0 or p + N_FFT > acc.shape[0]:
                 continue
             acc[p:p + N_FFT] += rec[i]
@@ -234,7 +262,6 @@ def _true_peak_limiter(x, sr, ceiling=0.97):
 
 
 def process_studio_voice(audio, sr, opts, progress_cb=None):
-    """Цепочка: HPF+нотчи -> Remove Music(side) -> LSA-denoise -> DeEss -> EQ -> LUFS -> TP-limiter."""
     x = np.asarray(audio, dtype=np.float32)
     if x.ndim == 1:
         x = np.column_stack([x, x])
@@ -247,8 +274,7 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
     if opts.get("wind_cut", True):
         cutoff = 100 if opts.get("strong_denoise") else 75
         x = _filt(_sos_highpass(cutoff, SR, 2), x)
-        hum = 50.0
-        sos = np.vstack([_sos_notch(hum * k, SR) for k in (1, 2, 3, 4, 5, 6)])
+        sos = np.vstack([_sos_notch(50.0 * k, SR) for k in (1, 2, 3, 4, 5, 6)])
         x = _filt(sos, x)
 
     if opts.get("remove_music", False) and x.shape[1] == 2:
@@ -258,12 +284,15 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
 
     if opts.get("denoise", True):
         if progress_cb:
-            progress_cb("AI Denoise (MMSE-LSA)…")
+            progress_cb("VAD + кристальная очистка…")
         chans = []
         for ch in range(x.shape[1]):
+            views = _frame_views(x[:, ch])
+            snr, enr = _pass1_metrics(views)
+            gate = _make_gate(snr, enr, bool(opts.get("strong_denoise")))
             state = {"g": np.ones(N_FFT // 2 + 1, dtype=np.float32),
                      "post": np.ones(N_FFT // 2 + 1, dtype=np.float32)}
-            chans.append(_denoise_channel(x[:, ch], opts, state))
+            chans.append(_pass2_clean(views, gate, opts, state))
         x = np.column_stack(chans) if len(chans) > 1 else chans[0][:, None]
 
     if opts.get("studio_eq", True):
@@ -271,9 +300,9 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
             progress_cb("Studio EQ…")
         eq = np.vstack([
             _biquad_shelf(120, 1.0, SR, "low"),
-            _biquad_peaking(250, -1.5, 1.0, SR),
-            _biquad_peaking(3200, 2.5, 1.2, SR),
-            _biquad_shelf(10000, 2.0, SR, "high"),
+            _biquad_peaking(250, -1.0, 1.0, SR),
+            _biquad_peaking(3200, 2.0, 1.2, SR),
+            _biquad_shelf(10000, 1.5, SR, "high"),
         ])
         x = _filt(eq, x)
 
