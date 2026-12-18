@@ -11,7 +11,7 @@ BS.1770-4 gated LUFS -16, true-peak limiter.
 import numpy as np
 from scipy import signal
 from scipy.fft import rfft, irfft
-from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d, median_filter1d
+from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d, median_filter
 
 HAS_DEEPFILTER = False
 HAS_RNN = False
@@ -170,7 +170,7 @@ def _learn_noise_print(views, quiet, energy):
         sums, cnt = accumulate(np.ones(K, dtype=bool))
     print_psd = (sums / max(cnt, 1)).astype(np.float32) + 1e-12
 
-    med = median_filter1d(print_psd, size=31, mode="nearest")
+    med = median_filter(print_psd, size=31, mode="nearest")
     peaks = (print_psd > 6.0 * med) & (print_psd > np.percentile(print_psd, 90) * 0.3) & (_FREQS >= 400)
     tonal_gain = np.ones(nb, dtype=np.float32)
     idx = np.where(peaks)[0]
@@ -261,7 +261,6 @@ def _pass2_clean(views, gate, print_psd, tonal_gain, opts, state):
             gd, mask = _deess_gain(mag2, freqs)
             if gd is not None:
                 g = g * (1.0 - mask[None, :] * (1.0 - gd[:, None]))
-        # Дообучение слепка шума в паузах.
         q = vad < 0.05
         if q.any():
             print_psd = (0.95 * print_psd + 0.05 * mag2[q].mean(axis=0)).astype(np.float32)
