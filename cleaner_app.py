@@ -131,11 +131,11 @@ class VoiceCleanerApp:
     def _show_engine_status(self):
         engines = []
         if HAS_DEEPFILTER:
-            engines.append("DeepFilterNet ✓")
+            engines.append("DeepFilterNet AI ✓")
         if HAS_RNN:
             engines.append("RNNoise ✓")
         if HAS_NOISEREDUCE:
-            engines.append("SpectralGate ✓")
+            engines.append("Резервный спектральный фильтр ✓")
         status = ("🧠 Движки: " + " | ".join(engines)) if engines else "⚠ Нет нейросетей!"
         self.engine_lbl.configure(text=status)
 
@@ -170,12 +170,11 @@ class VoiceCleanerApp:
         opts_frame.place(x=35, y=352, width=710, height=200)
         self.vars = {k: tk.BooleanVar(value=v) for k, v in [
             ("wind_cut", True), ("denoise", True), ("strong_denoise", True),
-            ("remove_music", False), ("deesser", True), ("studio_eq", True), ("leveler", True)]}
+            ("deesser", True), ("studio_eq", True), ("leveler", True)]}
         opts_ui = [
             ("wind_cut", "🌬 High-Pass: удаление гула, ветра, топота"),
             ("denoise", "🧠 DeepFilterNet AI: нейросетевое удаление шума"),
             ("strong_denoise", "💪 Максимальная очистка: подавить остаточный шум"),
-            ("remove_music", "🎵 (не используется)"),
             ("deesser", "🔇 De-Esser: смягчение свистящих «с/ц»"),
             ("studio_eq", "🎙 Studio EQ: окрас студийного микрофона"),
             ("leveler", "📊 Loudness -16 LUFS: выравнивание громкости"),
