@@ -169,13 +169,13 @@ class VoiceCleanerApp:
         opts_frame = tk.Frame(self.root, bg=BG)
         opts_frame.place(x=35, y=352, width=710, height=200)
         self.vars = {k: tk.BooleanVar(value=v) for k, v in [
-            ("wind_cut", True), ("denoise", True), ("strong_denoise", False),
+            ("wind_cut", True), ("denoise", True), ("strong_denoise", True),
             ("remove_music", False), ("deesser", True), ("studio_eq", True), ("leveler", True)]}
         opts_ui = [
             ("wind_cut", "🌬 High-Pass: удаление гула, ветра, топота"),
-            ("denoise", "🧠 AI Denoise: скан шума + слепок + вычитание"),
-            ("strong_denoise", "💪 Strong Mode: для сильного шума/улицы"),
-            ("remove_music", "🎵 Remove Music: подавление фоновой музыки"),
+            ("denoise", "🧠 DeepFilterNet AI: нейросетевое удаление шума"),
+            ("strong_denoise", "💪 Максимальная очистка: подавить остаточный шум"),
+            ("remove_music", "🎵 (не используется)"),
             ("deesser", "🔇 De-Esser: смягчение свистящих «с/ц»"),
             ("studio_eq", "🎙 Studio EQ: окрас студийного микрофона"),
             ("leveler", "📊 Loudness -16 LUFS: выравнивание громкости"),
