@@ -1,12 +1,7 @@
-"""VOICE CLEANER DSP: слепок шума (noise print) + кристальная очистка.
-1) Авто-обучение: тихие участки без речи -> спектральный слепок шума +
-   тональные частоты (писк/гул) -> узкие нотчи.
-2) Вычитание именно этого шума: spectral subtraction слепка + MMSE-LSA
-   с PSD из слепка; дообучение слепка в паузах (EMA).
-3) VAD-гейт в абсолютную тишину между фразами (hangover + фейды).
-Плюс: HPF SOS, hum-нотчи 50 Гц, Remove Music, De-Esser, Studio EQ (RBJ),
-BS.1770-4 gated LUFS -16, true-peak limiter.
-Только numpy/scipy: без torch, без моделей, без сети, без scipy.special.
+"""VOICE CLEANER DSP: слепок шума + кристальная очистка БЕЗ задавливания голоса.
+Скан всей дорожки -> маска речи -> слепок шума -> вычитание с защитой голоса ->
+VAD-тишина -> остаточный экспандер -> EQ -> мягкий компрессор + LUFS -16 ->
+true-peak limiter 0.98 (голос остаётся громким и живым).
 """
 import numpy as np
 from scipy import signal
@@ -134,17 +129,16 @@ def _make_gate(snr, enr, strong):
     m_snr = np.clip(np.log10(np.maximum(snr, 1e-3)) / 1.2, 0.0, 1.0)
     m_en = np.clip(np.log10(np.maximum(enr, 1e-3)) / 1.0, 0.0, 1.0)
     p = np.clip(0.4 * m_snr + 0.6 * m_en, 0.0, 1.0)
-    thr = 0.35 if strong else 0.30
+    thr = 0.32 if strong else 0.26
     binary = (p > thr).astype(np.float32)
-    hang_s = 0.12 if strong else 0.18
+    hang_s = 0.14 if strong else 0.20
     hang = maximum_filter1d(binary, size=max(3, int(hang_s * SR / HOP)), mode="nearest")
     gate = uniform_filter1d(hang, size=5, mode="nearest").astype(np.float32)
-    quiet = p < thr * 0.8
+    quiet = (p < thr * 0.5)
     return gate, quiet
 
 
 def _learn_noise_print(views, quiet, energy):
-    """Слепок шума: спектр по участкам без речи + тональные частоты."""
     nb = N_FFT // 2 + 1
     K = len(views)
 
@@ -164,7 +158,7 @@ def _learn_noise_print(views, quiet, energy):
 
     sums, cnt = accumulate(quiet)
     if cnt < int(0.25 * SR / HOP):
-        thr_e = np.percentile(energy, 15)
+        thr_e = np.percentile(energy, 12)
         sums, cnt = accumulate(energy <= thr_e)
     if cnt == 0:
         sums, cnt = accumulate(np.ones(K, dtype=bool))
@@ -236,8 +230,9 @@ def _pass2_clean(views, gate, print_psd, tonal_gain, opts, state):
     norm = np.zeros(n + N_FFT, dtype=np.float32)
     freqs = _FREQS
     strong = bool(opts.get("strong_denoise"))
-    floor = 0.02 if strong else 0.04
-    beta = 1.25 if strong else 1.0
+    floor_speech = 0.10 if strong else 0.14
+    floor_noise = 0.02 if strong else 0.04
+    beta = 1.45 if strong else 1.15
     do_music = bool(opts.get("remove_music"))
     do_deess = bool(opts.get("deesser"))
     win2 = _WIN ** 2
@@ -247,14 +242,19 @@ def _pass2_clean(views, gate, print_psd, tonal_gain, opts, state):
         spec = rfft(frames, axis=1, workers=-1)
         mag2 = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
         local = _noise_psd_local(mag2)
-        noise = 0.7 * print_psd[None, :] + 0.3 * local
-        g_lsa = _lsa_gain(mag2, noise, state, floor)
-        mag = np.sqrt(mag2)
-        g_ss = np.clip(1.0 - beta * nm / (mag + 1e-9), 0.0, 1.0)
-        g = np.minimum(g_lsa, np.maximum(g_ss, floor))
-        g = g * tonal_gain[None, :]
-        g = g * gate[k0:k1, None]
+        noise = 0.5 * print_psd[None, :] + 0.5 * local
         vad = gate[k0:k1]
+        floor_map = floor_noise + (floor_speech - floor_noise) * vad[:, None]
+        g_lsa = _lsa_gain(mag2, noise, state, floor_speech)
+        g_lsa = np.maximum(g_lsa, floor_map)
+        mag = np.sqrt(mag2)
+        beta_map = beta * (1.0 - 0.65 * vad[:, None])
+        g_ss = np.clip(1.0 - beta_map * nm / (mag + 1e-9), 0.0, 1.0)
+        g_ss = np.maximum(g_ss, floor_map)
+        g = g_lsa * (0.35 + 0.65 * g_ss)
+        g = np.maximum(g, floor_map * vad[:, None])
+        g = g * tonal_gain[None, :]
+        g = g * vad[:, None]
         if do_music:
             g = g * _music_gain(mag2, vad, freqs)
         if do_deess:
@@ -275,6 +275,20 @@ def _pass2_clean(views, gate, print_psd, tonal_gain, opts, state):
             norm[p:p + N_FFT] += win2
     out = acc[:n] / np.maximum(norm[:n], 1e-6)
     return out.astype(np.float32)
+
+
+def _residual_expander(x, sr):
+    """Дочищает остаточный шум между словами, не трогая речь."""
+    win = max(3, int(0.010 * sr))
+    env = np.sqrt(uniform_filter1d(x * x, size=win, axis=0, mode="nearest") + 1e-12)
+    noise_rms = np.percentile(env, 20) + 1e-9
+    ratio = env / noise_rms
+    g = np.clip((ratio - 1.1) / 1.2, 0.0, 1.0)
+    g = maximum_filter1d(g, size=max(3, int(0.06 * sr)), axis=0, mode="nearest")
+    g = uniform_filter1d(g, size=max(3, int(0.004 * sr)), axis=0, mode="nearest")
+    if x.ndim == 2:
+        g = g[:, None]
+    return (x * g).astype(np.float32)
 
 
 def _k_weight_sos(sr):
@@ -306,18 +320,47 @@ def _integrated_lufs(x, sr):
     return -0.691 + 10 * np.log10(max(z[keep2].mean(), 1e-12))
 
 
-def _true_peak_limiter(x, sr, ceiling=0.97):
+def _soft_compressor(x, sr, thr=-10.0, knee=6.0, ratio=2.5):
+    env = maximum_filter1d(np.abs(x), size=max(3, int(0.003 * sr)), axis=0, mode="nearest")
+    a = np.exp(-1.0 / (0.08 * sr))
+    env = signal.lfilter([1 - a], [1.0, -a], env, axis=0)
+    db = 20 * np.log10(np.maximum(env, 1e-9))
+    over = db - thr
+    lin = over * (1 - 1 / ratio)
+    soft = ((over + knee / 2) ** 2) / (2 * knee) * (1 - 1 / ratio)
+    gr = np.where(over <= -knee / 2, 0.0, np.where(over >= knee / 2, lin, soft))
+    gr = signal.lfilter([0.2], [1.0, -0.8], gr, axis=0)
+    g = (10 ** (-gr / 20.0)).astype(np.float32)
+    if x.ndim == 2:
+        g = g[:, None] if g.ndim == 1 else g
+    return (x * g).astype(np.float32)
+
+
+def _true_peak_limiter(x, sr, ceiling=0.98):
     os4 = signal.resample_poly(x, 4, 1, axis=0)
-    env = maximum_filter1d(np.abs(os4), size=max(3, int(0.005 * 4 * sr)), axis=0, mode="nearest")
+    env = maximum_filter1d(np.abs(os4), size=max(3, int(0.004 * 4 * sr)), axis=0, mode="nearest")
     env = env[::4][:len(x)]
     g = np.minimum(1.0, ceiling / np.maximum(env, 1e-9)).astype(np.float32)
-    g = minimum_filter1d(g, size=max(3, int(0.002 * sr)), axis=0, mode="nearest")
-    a = np.exp(-1.0 / (0.05 * sr))
+    g = minimum_filter1d(g, size=max(3, int(0.0015 * sr)), axis=0, mode="nearest")
+    a = np.exp(-1.0 / (0.04 * sr))
     rel = signal.lfilter([1 - a], [1.0, -a], g, axis=0).astype(np.float32)
     g = np.minimum(g, rel)
     if x.ndim == 2:
         g = g[:, None] if g.ndim == 1 else g
     return (x * g).astype(np.float32)
+
+
+def _level_and_limit(x, sr):
+    loud = _integrated_lufs(x, sr)
+    g = 10 ** ((-16.0 - loud) / 20.0) if np.isfinite(loud) else 1.0
+    x = (x * g).astype(np.float32)
+    x = _soft_compressor(x, sr)
+    loud2 = _integrated_lufs(x, sr)
+    trim = 10 ** ((-16.0 - loud2) / 20.0) if np.isfinite(loud2) else 1.0
+    peak = float(np.max(np.abs(x))) + 1e-9
+    trim = min(trim, 0.98 / peak)
+    x = (x * trim).astype(np.float32)
+    return _true_peak_limiter(x, sr, 0.98)
 
 
 def process_studio_voice(audio, sr, opts, progress_cb=None):
@@ -342,7 +385,7 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
         x = np.column_stack([mid + side, mid - side]).astype(np.float32)
 
     if progress_cb:
-        progress_cb("Обучение слепка шума…")
+        progress_cb("Скан дорожки + слепок шума…")
     chans = []
     for ch in range(x.shape[1]):
         views = _frame_views(x[:, ch])
@@ -353,7 +396,8 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
             progress_cb("Вычитание шума + VAD-тишина…")
         state = {"g": np.ones(N_FFT // 2 + 1, dtype=np.float32),
                  "post": np.ones(N_FFT // 2 + 1, dtype=np.float32)}
-        chans.append(_pass2_clean(views, gate, print_psd, tonal_gain, opts, state))
+        cleaned = _pass2_clean(views, gate, print_psd, tonal_gain, opts, state)
+        chans.append(_residual_expander(cleaned, SR))
     x = np.column_stack(chans) if len(chans) > 1 else chans[0][:, None]
 
     if opts.get("studio_eq", True):
@@ -369,15 +413,10 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
 
     if opts.get("leveler", True):
         if progress_cb:
-            progress_cb("Loudness -16 LUFS…")
-        loud = _integrated_lufs(x, SR)
-        if np.isfinite(loud):
-            gain = 10 ** ((-16.0 - loud) / 20.0)
-            x = (x * gain).astype(np.float32)
-
-    if progress_cb:
-        progress_cb("True-peak limiter…")
-    x = _true_peak_limiter(x, SR, 0.97)
+            progress_cb("Громкость -16 LUFS (без задавливания)…")
+        x = _level_and_limit(x, SR)
+    else:
+        x = _true_peak_limiter(x, SR, 0.98)
 
     if orig_sr != SR:
         x = signal.resample_poly(x, orig_sr, SR, axis=0).astype(np.float32)
