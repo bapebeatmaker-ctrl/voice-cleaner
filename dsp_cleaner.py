@@ -3,14 +3,29 @@
 VAD-тишина -> остаточный экспандер -> EQ -> мягкий компрессор + LUFS -16 ->
 true-peak limiter 0.98 (голос остаётся громким и живым).
 """
+import os
+import threading
 import numpy as np
 from scipy import signal
+
+try:
+    import torch
+    from df.enhance import enhance as _df_enhance, init_df as _df_init
+    HAS_DEEPFILTER = True
+except Exception:
+    torch = None
+    _df_enhance = None
+    _df_init = None
+    HAS_DEEPFILTER = False
 from scipy.fft import rfft, irfft
 from scipy.ndimage import uniform_filter1d, minimum_filter1d, maximum_filter1d, median_filter
 
-HAS_DEEPFILTER = False
 HAS_RNN = False
-HAS_NOISEREDUCE = True
+HAS_NOISEREDUCE = False
+
+_DF_MODEL = None
+_DF_STATE = None
+_DF_LOCK = threading.Lock()
 
 SR = 48000
 N_FFT = 1024
@@ -21,6 +36,52 @@ _WIN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
 _FREQS = np.fft.rfftfreq(N_FFT, 1.0 / SR).astype(np.float32)
 _BAND = (_FREQS >= 300) & (_FREQS <= 3400)
 _EULER = 0.5772156649015329
+
+
+
+def _get_deepfilter():
+    """Load the pretrained DeepFilterNet model once, on CPU, when processing starts."""
+    global _DF_MODEL, _DF_STATE
+    if not HAS_DEEPFILTER:
+        raise RuntimeError("DeepFilterNet не установлен")
+    if _DF_MODEL is None:
+        with _DF_LOCK:
+            if _DF_MODEL is None:
+                if torch.get_num_threads() > 4:
+                    torch.set_num_threads(4)
+                model, state, _ = _df_init()
+                model = model.to(device="cpu").eval()
+                _DF_MODEL, _DF_STATE = model, state
+    return _DF_MODEL, _DF_STATE
+
+
+def _deepfilter_channel(audio):
+    """Run the pretrained neural speech denoiser on one 48 kHz channel."""
+    model, state = _get_deepfilter()
+    tensor = torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32)).unsqueeze(0)
+    with torch.inference_mode():
+        cleaned = _df_enhance(model, state, tensor)
+    if hasattr(cleaned, "detach"):
+        cleaned = cleaned.detach().cpu().numpy()
+    cleaned = np.asarray(cleaned, dtype=np.float32).reshape(-1)
+    if len(cleaned) < len(audio):
+        cleaned = np.pad(cleaned, (0, len(audio) - len(cleaned)))
+    elif len(cleaned) > len(audio):
+        cleaned = cleaned[:len(audio)]
+    if not np.isfinite(cleaned).all():
+        raise RuntimeError("DeepFilterNet вернул некорректный аудиосигнал")
+    return cleaned
+
+
+def _deepfilter_stereo(audio, progress_cb=None):
+    """Denoise channels independently to avoid stereo phase cancellation."""
+    channels = []
+    for index in range(audio.shape[1]):
+        if progress_cb:
+            progress_cb(f"DeepFilterNet AI: очистка канала {index + 1}/{audio.shape[1]}…")
+        channels.append(_deepfilter_channel(audio[:, index]))
+    return np.column_stack(channels).astype(np.float32)
+
 
 
 def _e1(x):
@@ -370,50 +431,48 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
     orig_sr = int(sr)
     if orig_sr != SR:
         x = signal.resample_poly(x, SR, orig_sr, axis=0).astype(np.float32)
-    if progress_cb:
-        progress_cb("High-Pass / hum…")
 
+    if progress_cb:
+        progress_cb("Анализ и удаление гула…")
     if opts.get("wind_cut", True):
-        cutoff = 100 if opts.get("strong_denoise") else 75
+        cutoff = 80 if opts.get("strong_denoise") else 55
         x = _filt(_sos_highpass(cutoff, SR, 2), x)
-        sos = np.vstack([_sos_notch(50.0 * k, SR) for k in (1, 2, 3, 4, 5, 6)])
-        x = _filt(sos, x)
+        # Only mains hum: broad harmonic notches were damaging the voice fundamentals.
+        x = _filt(_sos_notch(50.0, SR, q=28.0), x)
 
-    if opts.get("remove_music", False) and x.shape[1] == 2:
-        mid = 0.5 * (x[:, 0] + x[:, 1])
-        side = 0.5 * (x[:, 0] - x[:, 1]) * 0.45
-        x = np.column_stack([mid + side, mid - side]).astype(np.float32)
-
-    if progress_cb:
-        progress_cb("Скан дорожки + слепок шума…")
-    chans = []
-    for ch in range(x.shape[1]):
-        views = _frame_views(x[:, ch])
-        snr, enr, energy = _pass1_metrics(views)
-        gate, quiet = _make_gate(snr, enr, bool(opts.get("strong_denoise")))
-        print_psd, tonal_gain = _learn_noise_print(views, quiet, energy)
-        if progress_cb:
-            progress_cb("Вычитание шума + VAD-тишина…")
-        state = {"g": np.ones(N_FFT // 2 + 1, dtype=np.float32),
-                 "post": np.ones(N_FFT // 2 + 1, dtype=np.float32)}
-        cleaned = _pass2_clean(views, gate, print_psd, tonal_gain, opts, state)
-        chans.append(_residual_expander(cleaned, SR))
-    x = np.column_stack(chans) if len(chans) > 1 else chans[0][:, None]
+    if opts.get("denoise", True):
+        if HAS_DEEPFILTER:
+            try:
+                x = _deepfilter_stereo(x, progress_cb)
+                if opts.get("strong_denoise", False):
+                    if progress_cb:
+                        progress_cb("Максимальное подавление остаточного шума…")
+                    x = np.column_stack([
+                        _residual_expander(x[:, ch], SR) for ch in range(x.shape[1])
+                    ]).astype(np.float32)
+            except Exception as model_error:
+                if progress_cb:
+                    progress_cb(f"AI недоступен ({model_error}); включён резервный фильтр…")
+                x = _spectral_fallback(x, opts, progress_cb)
+        else:
+            if progress_cb:
+                progress_cb("DeepFilterNet не установлен; резервная очистка…")
+            x = _spectral_fallback(x, opts, progress_cb)
 
     if opts.get("studio_eq", True):
         if progress_cb:
-            progress_cb("Studio EQ…")
+            progress_cb("Естественная коррекция тембра…")
         eq = np.vstack([
-            _biquad_shelf(120, 1.0, SR, "low"),
-            _biquad_peaking(250, -1.0, 1.0, SR),
-            _biquad_peaking(3200, 2.0, 1.2, SR),
-            _biquad_shelf(10000, 1.5, SR, "high"),
+            _biquad_shelf(120, 0.6, SR, "low"),
+            _biquad_peaking(250, -0.8, 1.0, SR),
+            _biquad_peaking(3200, 1.5, 1.2, SR),
+            _biquad_shelf(10000, 0.8, SR, "high"),
         ])
         x = _filt(eq, x)
 
     if opts.get("leveler", True):
         if progress_cb:
-            progress_cb("Громкость -16 LUFS (без задавливания)…")
+            progress_cb("Выравнивание громкости и защита пиков…")
         x = _level_and_limit(x, SR)
     else:
         x = _true_peak_limiter(x, SR, 0.98)
@@ -421,3 +480,21 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
     if orig_sr != SR:
         x = signal.resample_poly(x, orig_sr, SR, axis=0).astype(np.float32)
     return np.clip(x, -1.0, 1.0).astype(np.float32)
+
+
+def _spectral_fallback(audio, opts, progress_cb=None):
+    """Fallback only: original two-pass spectral denoiser for machines without the AI model."""
+    channels = []
+    for ch in range(audio.shape[1]):
+        if progress_cb:
+            progress_cb("Резервная спектральная очистка…")
+        views = _frame_views(audio[:, ch])
+        snr, enr, energy = _pass1_metrics(views)
+        gate, quiet = _make_gate(snr, enr, bool(opts.get("strong_denoise")))
+        print_psd, tonal_gain = _learn_noise_print(views, quiet, energy)
+        state = {"g": np.ones(N_FFT // 2 + 1, dtype=np.float32),
+                 "post": np.ones(N_FFT // 2 + 1, dtype=np.float32)}
+        cleaned = _pass2_clean(views, gate, print_psd, tonal_gain, opts, state)
+        channels.append(_residual_expander(cleaned, SR))
+    return np.column_stack(channels).astype(np.float32)
+
