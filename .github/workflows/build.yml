@@ -19,6 +19,10 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller
 
+      - name: Verify AI model loads
+        run: |
+          python -c "import torch; from df.enhance import init_df; model, state, _ = init_df(); model.eval(); print('DeepFilterNet model loaded successfully on CPU')"
+
       - name: Build EXE
         shell: cmd
         run: |
