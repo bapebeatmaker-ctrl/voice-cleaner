@@ -14,13 +14,15 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install numpy scipy soundfile sounddevice imageio-ffmpeg windnd pillow
-          pip install pyinstaller
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
 
       - name: Build EXE
         shell: cmd
         run: |
-          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-submodules scipy --name "VOICE_CLEANER" cleaner_app.py
+          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-all torch --collect-all torchaudio --collect-all df --collect-all libdf --collect-submodules scipy --name "VOICE_CLEANER" cleaner_app.py
 
       - uses: actions/upload-artifact@v4
         with:
