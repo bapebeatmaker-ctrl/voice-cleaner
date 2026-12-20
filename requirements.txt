@@ -1,7 +1,11 @@
-numpy>=1.24.0
+numpy>=1.24.0,<2.0
 scipy>=1.10.0
 soundfile>=0.12.0
 sounddevice>=0.4.6
 imageio-ffmpeg>=0.4.9
 Pillow>=10.0.0
 windnd>=1.0.7; sys_platform == 'win32'
+
+deepfilternet==0.5.6
+torch==2.1.2
+torchaudio==2.1.2
