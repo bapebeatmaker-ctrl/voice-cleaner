@@ -14,13 +14,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install numpy scipy soundfile sounddevice imageio-ffmpeg windnd
+          pip install numpy scipy soundfile sounddevice imageio-ffmpeg windnd pillow
           pip install pyinstaller
 
       - name: Build EXE
         shell: cmd
         run: |
-          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-submodules scipy --name "VOICE_CLEANER" cleaner_app.py
+          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-submodules scipy --name "VOICE_CLEANER" cleaner_app.py
 
       - uses: actions/upload-artifact@v4
         with:
