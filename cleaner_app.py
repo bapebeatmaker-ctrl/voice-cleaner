@@ -1,3 +1,38 @@
+# PyInstaller --windowed sets sys.stdout/sys.stderr to None on Windows.
+# Some AI/model-download dependencies call .write() during initialization.
+# Provide a quiet, file-backed sink BEFORE importing torch/Inworld or other
+# libraries so their progress/logging code cannot crash with NoneType.write.
+import sys
+import os
+
+class _QuietConsoleStream:
+    encoding = "utf-8"
+    errors = "replace"
+    closed = False
+    def write(self, value):
+        try:
+            return len(value) if value is not None else 0
+        except Exception:
+            return 0
+    def flush(self):
+        return None
+    def isatty(self):
+        return False
+    def writable(self):
+        return True
+    def fileno(self):
+        raise OSError("No console is attached to this windowed application")
+    @property
+    def buffer(self):
+        return self
+    def write_bytes(self, value):
+        return len(value) if value is not None else 0
+
+if sys.stdout is None:
+    sys.stdout = _QuietConsoleStream()
+if sys.stderr is None:
+    sys.stderr = _QuietConsoleStream()
+
 import os
 import threading
 import tkinter as tk
