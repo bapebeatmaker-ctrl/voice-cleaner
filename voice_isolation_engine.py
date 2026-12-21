@@ -65,16 +65,18 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
         return x.copy()
 
     model = _get_model(progress_cb)
-    model.offline_passes = 2 if opts.get("strong_denoise", True) else 1
 
     if progress_cb:
         progress_cb(
-            "Inworld AI: отделение человеческой речи от шума, "
-            "техники, транспорта, музыки и других фоновых звуков…"
+            "Inworld AI: первый проход — отделение человеческой речи "
+            "от фоновых звуков…"
         )
 
-    # Mono downmix is performed by the upstream model. Shorter overlapping
-    # windows reduce peak RAM on ordinary Windows PCs.
+    # Inworld v1 exposes a single isolate() inference per call. The
+    # offline_passes attribute is not a supported public control for stacking
+    # denoising passes, so the former checkbox did not reliably change output.
+    # Run an actual second inference on the first pass output when MAXIMUM is
+    # enabled. This makes the stronger mode measurably distinct.
     cleaned = model.isolate(
         np.ascontiguousarray(x),
         int(sr),
@@ -82,6 +84,20 @@ def process_studio_voice(audio, sr, opts, progress_cb=None):
         overlap_seconds=1.0,
     )
     cleaned = np.asarray(cleaned, dtype=np.float32).reshape(-1)
+
+    if opts.get("strong_denoise", True):
+        if progress_cb:
+            progress_cb(
+                "МАКСИМУМ: второй проход — дополнительное удаление "
+                "оставшихся фоновых звуков…"
+            )
+        cleaned = model.isolate(
+            np.ascontiguousarray(cleaned),
+            int(sr),
+            chunk_seconds=4.0,
+            overlap_seconds=1.0,
+        )
+        cleaned = np.asarray(cleaned, dtype=np.float32).reshape(-1)
 
     if not np.isfinite(cleaned).all():
         raise RuntimeError("AI вернул некорректный аудиосигнал.")
