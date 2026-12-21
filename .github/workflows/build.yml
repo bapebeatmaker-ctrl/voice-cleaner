@@ -19,14 +19,14 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller
 
-      - name: Verify AI model loads
+      - name: Download and verify Inworld offline AI model
         run: |
-          python -c "import torch; from df.enhance import init_df; model, state, _ = init_df(); model.eval(); print('DeepFilterNet model loaded successfully on CPU')"
+          python -c "from inworld import voice_isolation; model = voice_isolation.VoiceIsolator('inworld/voice-isolator', mode='offline', device='cpu', precision='fp32', offline_passes=2); print('Inworld Voice Isolator v1 loaded successfully')"
 
       - name: Build EXE
         shell: cmd
         run: |
-          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-all torch --collect-all torchaudio --collect-all df --collect-all libdf --collect-submodules scipy --name "VOICE_CLEANER" cleaner_app.py
+          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-all torch --collect-all torchaudio --collect-all inworld --collect-all safetensors --collect-all huggingface_hub --collect-all scipy --name "VOICE_CLEANER" cleaner_app.py
 
       - uses: actions/upload-artifact@v4
         with:

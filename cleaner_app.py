@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox
 import numpy as np
 import sounddevice as sd
 from PIL import Image, ImageTk, ImageFilter
-from dsp_cleaner import process_studio_voice, HAS_DEEPFILTER, HAS_NOISEREDUCE, HAS_RNN
+from voice_isolation_engine import process_studio_voice, HAS_VOICE_ISOLATOR
 from media_io import VIDEO_EXTS, load_any_media, save_clean_media
 
 try:
@@ -110,7 +110,7 @@ class WaveformCanvas(tk.Canvas):
 class VoiceCleanerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("VOICE CLEANER — AI Noise Remover")
+        self.root.title("VOICE CLEANER — AI Voice Isolation")
         self.root.geometry("780x760")
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
@@ -129,15 +129,13 @@ class VoiceCleanerApp:
         self._show_engine_status()
 
     def _show_engine_status(self):
-        engines = []
-        if HAS_DEEPFILTER:
-            engines.append("DeepFilterNet AI ✓")
-        if HAS_RNN:
-            engines.append("RNNoise ✓")
-        if HAS_NOISEREDUCE:
-            engines.append("Резервный спектральный фильтр ✓")
-        status = ("🧠 Движки: " + " | ".join(engines)) if engines else "⚠ Нет нейросетей!"
-        self.engine_lbl.configure(text=status)
+        if HAS_VOICE_ISOLATOR:
+            status = "🧠 Inworld Voice Isolator v1 — AI изоляция речи"
+            color = "#10b981"
+        else:
+            status = "⚠ AI-модуль не установлен"
+            color = "#ef4444"
+        self.engine_lbl.configure(text=status, fg=color)
 
     def _build_ui(self):
         tk.Label(self.root, text="VOICE", font=("Arial", 22, "bold"), bg=BG, fg="white").place(x=35, y=15)
@@ -169,15 +167,10 @@ class VoiceCleanerApp:
         opts_frame = tk.Frame(self.root, bg=BG)
         opts_frame.place(x=35, y=352, width=710, height=200)
         self.vars = {k: tk.BooleanVar(value=v) for k, v in [
-            ("wind_cut", True), ("denoise", True), ("strong_denoise", True),
-            ("deesser", True), ("studio_eq", True), ("leveler", True)]}
+            ("denoise", True), ("strong_denoise", True)]}
         opts_ui = [
-            ("wind_cut", "🌬 High-Pass: удаление гула, ветра, топота"),
-            ("denoise", "🧠 DeepFilterNet AI: нейросетевое удаление шума"),
-            ("strong_denoise", "💪 Максимальная очистка: подавить остаточный шум"),
-            ("deesser", "🔇 De-Esser: смягчение свистящих «с/ц»"),
-            ("studio_eq", "🎙 Studio EQ: окрас студийного микрофона"),
-            ("leveler", "📊 Loudness -16 LUFS: выравнивание громкости"),
+            ("denoise", "🧠 INWORLD AI — отделить голос от окружающих звуков"),
+            ("strong_denoise", "💪 МАКСИМУМ — два прохода нейросети для более жёсткой изоляции"),
         ]
         for key, text in opts_ui:
             tk.Checkbutton(opts_frame, text=text, variable=self.vars[key], bg=BG, fg="#e2e8f0",
@@ -239,8 +232,8 @@ class VoiceCleanerApp:
             return
         self.stop_audio()
         self.proc_btn.configure(state="disabled", text="⏳ ОБРАБОТКА...")
-        self.status.configure(text="🧠 Скан дорожки и очистка...")
-        self.progress_lbl.configure(text="Это может занять время...")
+        self.status.configure(text="🧠 AI изоляция голоса от всех фоновых звуков...")
+        self.progress_lbl.configure(text="Первый запуск загружает модель AI. Это может занять время...")
         self.root.update()
         opts = {k: v.get() for k, v in self.vars.items()}
         threading.Thread(target=self._worker, args=(opts,), daemon=True).start()
