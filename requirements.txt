@@ -5,7 +5,7 @@ sounddevice>=0.4.6
 imageio-ffmpeg>=0.4.9
 Pillow>=10.0.0
 windnd>=1.0.7; sys_platform == 'win32'
-
+huggingface_hub>=0.20.0
 torch==2.1.2
 torchaudio==2.1.2
 inworld-voice-isolation==1.0.0
