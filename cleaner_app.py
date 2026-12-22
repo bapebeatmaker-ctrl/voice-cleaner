@@ -43,6 +43,8 @@ import sounddevice as sd
 from PIL import Image, ImageTk, ImageFilter
 from voice_isolation_engine import process_studio_voice, HAS_VOICE_ISOLATOR
 from media_io import VIDEO_EXTS, load_any_media, save_clean_media
+from media_io import prepare_for_isolator, restore_shape
+from dsp_cleaner import clean_audio
 
 try:
     import windnd
@@ -205,7 +207,7 @@ class VoiceCleanerApp:
             ("denoise", True), ("strong_denoise", True)]}
         opts_ui = [
             ("denoise", "🧠 INWORLD AI — отделить голос от окружающих звуков"),
-            ("strong_denoise", "💪 МАКСИМУМ — два прохода нейросети для более жёсткой изоляции"),
+            ("strong_denoise", "💪 МАКСИМУМ — лёгкая постобработка (компрессия + лимитер)"),
         ]
         for key, text in opts_ui:
             tk.Checkbutton(opts_frame, text=text, variable=self.vars[key], bg=BG, fg="#e2e8f0",
@@ -275,9 +277,24 @@ class VoiceCleanerApp:
 
     def _worker(self, opts):
         try:
-            self.clean_audio = process_studio_voice(
-                self.raw_audio, self.sr, opts,
+            # 1. Подготовка входа: 48 кГц, моно, float32
+            audio_prepared, sr_prepared = prepare_for_isolator(self.raw_audio, self.sr)
+
+            # 2. Изоляция голоса (Inworld, один проход)
+            cleaned = process_studio_voice(
+                audio_prepared, sr_prepared, opts,
                 progress_cb=lambda m: self.root.after(0, lambda: self.progress_lbl.configure(text=m)))
+
+            # 3. Лёгкая постобработка (компрессия + лимитер, без шумоподавления)
+            if opts.get("strong_denoise", True):
+                cleaned = clean_audio(
+                    cleaned, sr_prepared, opts,
+                    progress_cb=lambda m: self.root.after(0, lambda: self.progress_lbl.configure(text=m)))
+
+            # 4. Возврат к исходной форме (моно/стерео)
+            cleaned = restore_shape(cleaned, self.raw_audio)
+
+            self.clean_audio = cleaned
             self.listen_clean = True
             self.root.after(0, self._done)
         except Exception as err:
