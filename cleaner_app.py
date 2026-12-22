@@ -62,10 +62,8 @@ PALETTES = {
     "after": {"peak": (61, 220, 151), "body": (178, 255, 214), "glow": (40, 220, 140)},
 }
 
-
 def _db(v):
     return 20 * np.log10(max(float(v), 1e-9))
-
 
 class WaveformCanvas(tk.Canvas):
     """Залитая волна: пиковый контур + RMS-тело, градиент, свечение, сетка секунд."""
@@ -143,7 +141,6 @@ class WaveformCanvas(tk.Canvas):
         self.create_text(8, 6, text=stats, fill="#c7d2e0", font=("Segoe UI", 8, "bold"), anchor="nw")
         self._playhead = self.create_line(0, 0, 0, h, fill="#ffffff", width=1, state="hidden")
 
-
 class VoiceCleanerApp:
     def __init__(self, root):
         self.root = root
@@ -207,7 +204,7 @@ class VoiceCleanerApp:
             ("denoise", True), ("strong_denoise", True)]}
         opts_ui = [
             ("denoise", "🧠 INWORLD AI — отделить голос от окружающих звуков"),
-            ("strong_denoise", "💪 МАКСИМУМ — лёгкая постобработка (компрессия + лимитер)"),
+            ("strong_denoise", "💪 МАКСИМУМ — два прохода нейросети + глубокий кристальный ноль"),
         ]
         for key, text in opts_ui:
             tk.Checkbutton(opts_frame, text=text, variable=self.vars[key], bg=BG, fg="#e2e8f0",
@@ -280,12 +277,12 @@ class VoiceCleanerApp:
             # 1. Подготовка входа: 48 кГц, моно, float32
             audio_prepared, sr_prepared = prepare_for_isolator(self.raw_audio, self.sr)
 
-            # 2. Изоляция голоса (Inworld, один проход)
+            # 2. AI-изоляция (1 проход; МАКСИМУМ = 2 прохода) + кристальный ноль
             cleaned = process_studio_voice(
                 audio_prepared, sr_prepared, opts,
                 progress_cb=lambda m: self.root.after(0, lambda: self.progress_lbl.configure(text=m)))
 
-            # 3. Лёгкая постобработка (компрессия + лимитер, без шумоподавления)
+            # 3. Совместимая постобработка (passthrough, без дублирования)
             if opts.get("strong_denoise", True):
                 cleaned = clean_audio(
                     cleaned, sr_prepared, opts,
@@ -333,7 +330,15 @@ class VoiceCleanerApp:
             take = min(rem, total - self.play_pos)
             if take <= 0:
                 break
-            outdata[pos:pos + take] = src[self.play_pos:self.play_pos + take]
+            seg = np.asarray(src[self.play_pos:self.play_pos + take], dtype=np.float32)
+            # Приводим кусок к форме потока: моно -> столбец, каналы по числу outdata.
+            if seg.ndim == 1:
+                seg = seg[:, None]
+            if seg.shape[1] == 1 and outdata.shape[1] > 1:
+                seg = np.repeat(seg, outdata.shape[1], axis=1)
+            elif seg.shape[1] > outdata.shape[1]:
+                seg = seg[:, :outdata.shape[1]]
+            outdata[pos:pos + take] = seg
             self.play_pos = (self.play_pos + take) % total
             pos += take
             rem -= take
@@ -395,7 +400,6 @@ class VoiceCleanerApp:
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось сохранить:\n{e}")
                 self.status.configure(text="❌ Ошибка сохранения.")
-
 
 if __name__ == "__main__":
     root = tk.Tk()
