@@ -17,16 +17,16 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements.txt
-          python -m pip install pyinstaller
+          python -m pip install pyinstaller huggingface_hub
 
-      - name: Download and verify Inworld offline AI model
+      - name: Bundle offline AI model weights
         run: |
-          python -c "from inworld import voice_isolation; model = voice_isolation.VoiceIsolator('inworld/voice-isolator', mode='offline', device='cpu', precision='fp32', offline_passes=2); print('Inworld Voice Isolator v1 loaded successfully')"
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('inworld/voice-isolator', cache_dir='hf_cache'); print('model bundled')"
 
       - name: Build EXE
         shell: cmd
         run: |
-          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-all torch --collect-all torchaudio --collect-all inworld --collect-all safetensors --collect-all huggingface_hub --collect-all scipy --name "VOICE_CLEANER" cleaner_app.py
+          pyinstaller --onefile --windowed --collect-all soundfile --collect-all sounddevice --collect-all imageio_ffmpeg --collect-all windnd --collect-all PIL --collect-all torch --collect-all torchaudio --collect-all inworld --collect-all safetensors --collect-all huggingface_hub --collect-all scipy --add-data "hf_cache;hf_cache" --name "VOICE_CLEANER" cleaner_app.py
 
       - uses: actions/upload-artifact@v4
         with:
